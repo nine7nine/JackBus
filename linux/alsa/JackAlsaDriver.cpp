@@ -623,6 +623,25 @@ jack_nframes_t JackAlsaDriver::last_frame_time() const
     return timer.CurFrame();
 }
 
+jack_nframes_t JackAlsaDriver::time_to_frames(jack_time_t time) const
+{
+    JackTimer timer;
+    fEngineControl->ReadFrameTime(&timer);
+    return timer.Time2Frames(time, fEngineControl->fBufferSize);
+}
+
+jack_time_t JackAlsaDriver::frames_to_time(jack_nframes_t frames) const
+{
+    JackTimer timer;
+    fEngineControl->ReadFrameTime(&timer);
+    return timer.Frames2Time(frames, fEngineControl->fBufferSize);
+}
+
+int JackAlsaDriver::server_priority() const
+{
+    return fEngineControl->fServerPriority;
+}
+
 } // end of namespace
 
 

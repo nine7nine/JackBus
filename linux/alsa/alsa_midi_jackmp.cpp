@@ -91,3 +91,23 @@ jack_nframes_t JACK_last_frame_time(jack_client_t *client)
 {
     return ((JackAlsaDriver*)client)->last_frame_time();
 }
+
+jack_time_t JACK_get_time(void)
+{
+    return GetMicroSeconds();
+}
+
+jack_nframes_t JACK_time_to_frames(jack_client_t *client, jack_time_t time)
+{
+    return ((JackAlsaDriver*)client)->time_to_frames(time);
+}
+
+jack_time_t JACK_frames_to_time(jack_client_t *client, jack_nframes_t frames)
+{
+    return ((JackAlsaDriver*)client)->frames_to_time(frames);
+}
+
+int JACK_server_priority(jack_client_t *client)
+{
+    return ((JackAlsaDriver*)client)->server_priority();
+}

@@ -38,6 +38,10 @@
  * 	create new ports or mark existing as dead
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE	/* sem_clockwait() */
+#endif
+
 #include <alsa/asoundlib.h>
 
 #include <stdlib.h>
@@ -47,7 +51,6 @@
 #include <pthread.h>
 #include <time.h>
 #include <ctype.h>
-#include <limits.h>
 
 #include "midiport.h"
 #include "ringbuffer.h"
@@ -55,6 +58,7 @@
 #include "JackError.h"
 
 #define NSEC_PER_SEC ((int64_t)1000*1000*1000)
+#define NSEC_PER_USEC ((int64_t)1000)
 
 enum {
 	MAX_PORTS = 64,
@@ -64,6 +68,9 @@ enum {
 	 * an assert() and aborted the server. */
 	PORT_RING_ENTRIES = 1024,
 	MAX_EVENT_SIZE = 1024,
+	OUT_RING_SIZE = 256*1024,	/* process callback -> output thread */
+	OUT_PENDING = 4096,		/* events waiting in the output thread */
+	OUT_INLINE = 8,			/* larger ones (SysEx) are allocated */
 };
 
 typedef struct port_t port_t;
@@ -83,7 +90,7 @@ struct port_t {
 	jack_port_t *jack_port;
 
 	jack_ringbuffer_t *early_events; // alsa_midi_event_t + data
-	int64_t last_out_time;
+	jack_time_t last_out_time;
 
 	void *jack_buf;
 };
@@ -96,6 +103,24 @@ typedef struct {
 	port_t *ports[MAX_PORTS];
 } stream_t;
 
+/* process callback -> output thread: this, then the bytes */
+typedef struct {
+	jack_time_t due;	/* JACK's clock, usecs */
+	snd_seq_addr_t dest;
+	uint32_t size;
+} out_head_t;
+
+typedef struct {
+	jack_time_t due;
+	uint32_t order;		/* events due at once leave as they came */
+	uint32_t size;
+	snd_seq_addr_t dest;
+	union {
+		unsigned char bytes[OUT_INLINE];
+		unsigned char *ptr;
+	} u;
+} out_event_t;
+
 typedef struct alsa_seqmidi {
 	alsa_midi_t ops;
 	jack_client_t *jack;
@@ -104,7 +129,18 @@ typedef struct alsa_seqmidi {
 	snd_seq_queue_timer_t* timer;
 	int client_id;
 	int port_id;
-	int queue;
+	int queue;	/* stamps the input */
+	int queue_tickless;	/* its timer is off: queue time = CLOCK_MONOTONIC - queue_epoch */
+	int64_t queue_epoch;
+
+	pthread_t out_thread;
+	int out_walking;
+	sem_t out_sem;
+	jack_ringbuffer_t *out_ring;	/* out_head_t + data */
+	out_event_t *out_heap;	/* output thread: the next one due first */
+	int out_pending;
+	uint32_t out_order;
+	int out_dropped;
 
 	int keep_walking;
 
@@ -132,8 +168,10 @@ struct process_info {
 	jack_nframes_t period_start;
 	jack_nframes_t sample_rate;
 	jack_nframes_t cur_frames;
+	int wrote;	/* output for the output thread */
 	int64_t alsa_time;
-	int have_alsa_time;	/* alsa_time and cur_frames sampled together (need_alsa_time) */
+	jack_time_t jack_time;
+	int have_alsa_time;	/* alsa_time and jack_time sampled together (need_alsa_time) */
 };
 
 enum PortType { PORT_INPUT = 0, PORT_OUTPUT = 1 };
@@ -234,6 +272,9 @@ alsa_midi_t* alsa_seqmidi_new(jack_client_t *client, const char* alsa_name)
 	self->port_add = jack_ringbuffer_create(PORT_RING_ENTRIES*sizeof(snd_seq_addr_t));
 	self->port_del = jack_ringbuffer_create(PORT_RING_ENTRIES*sizeof(port_t*));
 	sem_init(&self->port_sem, 0, 0);
+	sem_init(&self->out_sem, 0, 0);
+	self->out_ring = jack_ringbuffer_create(OUT_RING_SIZE);
+	self->out_heap = calloc(OUT_PENDING, sizeof(out_event_t));
 
 	stream_init(self, PORT_INPUT);
 	stream_init(self, PORT_OUTPUT);
@@ -263,9 +304,275 @@ void alsa_seqmidi_delete(alsa_midi_t *m)
 
 	jack_ringbuffer_free(self->port_add);
 	jack_ringbuffer_free(self->port_del);
+	jack_ringbuffer_free(self->out_ring);
+	free(self->out_heap);
 	sem_close(&self->port_sem);
+	sem_destroy(&self->out_sem);
 
 	free(self);
+}
+
+/*
+ * ==================== The queue ==============================
+ *
+ * The queue only stamps input (update_timestamp_of_queue() in the kernel). For
+ * that it has to run, but not to tick: the kernel adds the time since the last
+ * tick to the queue's time. A ticking timer costs an interrupt per tick, MIDI or
+ * not, and the stamps are late by as much as the last tick was. So the queue is
+ * started and its timer opened anew: the new one isn't started, the queue goes
+ * on running and its time is CLOCK_MONOTONIC less a constant. Checked here, as
+ * nothing promises it; if it doesn't hold the timer ticks, at its default rate.
+ */
+static
+int64_t monotonic_nsec(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * NSEC_PER_SEC + ts.tv_nsec;
+}
+
+/* CLOCK_MONOTONIC at the queue's time 0, the best of some samples; returns
+ * whether the queue runs */
+static
+int queue_sample_epoch(alsa_seqmidi_t *self, int64_t *epoch)
+{
+	snd_seq_queue_status_t *status;
+	int64_t best = INT64_MAX;
+	int i, running = 1;
+
+	snd_seq_queue_status_alloca(&status);
+	for (i = 0; i < 32; ++i) {
+		const snd_seq_real_time_t *t;
+		int64_t before = monotonic_nsec(), after;
+		if (snd_seq_get_queue_status(self->seq, self->queue, status) < 0)
+			return 0;
+		after = monotonic_nsec();
+		running = running && snd_seq_queue_status_get_status(status);
+		t = snd_seq_queue_status_get_real_time(status);
+		if (after - before < best) {
+			best = after - before;
+			*epoch = before + best / 2 - (t->tv_sec * NSEC_PER_SEC + t->tv_nsec);
+		}
+	}
+	return running;
+}
+
+static
+void queue_start(alsa_seqmidi_t *self)
+{
+	int64_t epoch = 0, later = 0;
+	int err;
+
+	self->queue_tickless = 0;
+
+	snd_seq_start_queue(self->seq, self->queue, 0);
+	snd_seq_drain_output(self->seq);
+
+	if ((err = snd_seq_get_queue_timer(self->seq, self->queue, self->timer)) == 0)
+		err = snd_seq_set_queue_timer(self->seq, self->queue, self->timer);
+	if (err < 0) {
+		error_log("failed to set the alsa queue timer: %s", snd_strerror(err));
+	} else if (queue_sample_epoch(self, &epoch)) {
+		usleep(3000);
+		if (queue_sample_epoch(self, &later) &&
+		    llabs(later - epoch) < 100 * NSEC_PER_USEC) {
+			self->queue_epoch = later;
+			self->queue_tickless = 1;
+			return;
+		}
+	}
+
+	info_log("alsa queue: with a ticking timer");
+	snd_seq_start_queue(self->seq, self->queue, 0);
+	snd_seq_drain_output(self->seq);
+}
+
+/*
+ * ==================== The output thread ==============================
+ *
+ * The process callback says what is due when; this thread sends it, at that
+ * time. Nothing pending: it sleeps until the process callback wakes it.
+ */
+static
+int out_before(const out_event_t *a, const out_event_t *b)
+{
+	if (a->due != b->due)
+		return a->due < b->due;
+	return (int32_t)(a->order - b->order) < 0;
+}
+
+static
+void out_push(alsa_seqmidi_t *self, const out_event_t *ev)
+{
+	out_event_t *h = self->out_heap;
+	int i = self->out_pending++;
+
+	while (i > 0 && out_before(ev, &h[(i - 1) / 2])) {
+		h[i] = h[(i - 1) / 2];
+		i = (i - 1) / 2;
+	}
+	h[i] = *ev;
+}
+
+static
+void out_pop(alsa_seqmidi_t *self, out_event_t *ev)
+{
+	out_event_t *h = self->out_heap;
+	int n = --self->out_pending, i = 0;
+	out_event_t last = h[n];
+
+	*ev = h[0];
+	for (;;) {
+		int c = 2 * i + 1;
+		if (c >= n)
+			break;
+		if (c + 1 < n && out_before(&h[c + 1], &h[c]))
+			++c;
+		if (!out_before(&h[c], &last))
+			break;
+		h[i] = h[c];
+		i = c;
+	}
+	h[i] = last;
+}
+
+/* Takes over what the process callback has written */
+static
+void out_fetch(alsa_seqmidi_t *self)
+{
+	jack_ringbuffer_t *ring = self->out_ring;
+	out_head_t head;
+
+	while (self->out_pending < OUT_PENDING &&
+	       jack_ringbuffer_peek(ring, (char*)&head, sizeof(head)) == sizeof(head) &&
+	       jack_ringbuffer_read_space(ring) >= sizeof(head) + head.size) {
+		out_event_t ev;
+		unsigned char *data = ev.u.bytes;
+
+		jack_ringbuffer_read_advance(ring, sizeof(head));
+		if (head.size > OUT_INLINE && !(data = ev.u.ptr = malloc(head.size))) {
+			jack_ringbuffer_read_advance(ring, head.size);
+			continue;
+		}
+		jack_ringbuffer_read(ring, (char*)data, head.size);
+		ev.due = head.due;
+		ev.order = self->out_order++;
+		ev.size = head.size;
+		ev.dest = head.dest;
+		out_push(self, &ev);
+	}
+}
+
+static
+void out_send(alsa_seqmidi_t *self, out_event_t *ev)
+{
+	snd_midi_event_t *codec = self->stream[PORT_OUTPUT].codec;
+	const unsigned char *data = ev->size > OUT_INLINE ? ev->u.ptr : ev->u.bytes;
+	long done = 0;
+
+	snd_midi_event_reset_encode(codec);
+	while (done < (long)ev->size) {
+		snd_seq_event_t alsa_event;
+		long used;
+
+		snd_seq_ev_clear(&alsa_event);
+		used = snd_midi_event_encode(codec, data + done, ev->size - done, &alsa_event);
+		if (used <= 0)
+			break; // invalid event
+		done += used;
+		if (alsa_event.type == SND_SEQ_EVENT_NONE)
+			continue;
+		snd_seq_ev_set_source(&alsa_event, self->port_id);
+		snd_seq_ev_set_dest(&alsa_event, ev->dest.client, ev->dest.port);
+		snd_seq_ev_set_direct(&alsa_event);
+		snd_seq_event_output_direct(self->seq, &alsa_event);
+	}
+	if (ev->size > OUT_INLINE)
+		free(ev->u.ptr);
+}
+
+/*
+ * Sleeps until something new comes or it may be time. A CPU in deep idle takes
+ * up to about a millisecond to wake, and it goes the deeper the longer the sleep:
+ * so the last stretches to the due time are short sleeps.
+ */
+static
+void out_sleep(alsa_seqmidi_t *self, int64_t usecs)
+{
+	static const int leads[] = { 2000, 600, 150 };
+	struct timespec ts;
+	int64_t until;
+	unsigned int i;
+
+	for (i = 0; i < sizeof(leads) / sizeof(leads[0]); ++i)
+		if (usecs > leads[i]) {
+			usecs -= leads[i];
+			break;
+		}
+	until = monotonic_nsec() + usecs * NSEC_PER_USEC;
+	ts.tv_sec = until / NSEC_PER_SEC;
+	ts.tv_nsec = until % NSEC_PER_SEC;
+	sem_clockwait(&self->out_sem, CLOCK_MONOTONIC, &ts);
+}
+
+static
+void* out_thread(void *arg)
+{
+	alsa_seqmidi_t *self = arg;
+	int dropped = __atomic_load_n(&self->out_dropped, __ATOMIC_RELAXED);
+
+	for (;;) {
+		int walking = __atomic_load_n(&self->out_walking, __ATOMIC_ACQUIRE);
+		int n = __atomic_load_n(&self->out_dropped, __ATOMIC_RELAXED);
+
+		if (n != dropped) {
+			error_log("alsa_seqmidi: output full, %d events lost", n - dropped);
+			dropped = n;
+		}
+		out_fetch(self);
+		if (self->out_pending) {
+			out_event_t ev;
+			int64_t wait = (int64_t)(self->out_heap[0].due - jack_get_time());
+
+			// when stopped, all that is due within the next periods still leaves in time
+			if (wait > 0 && (walking || wait < 1000000)) {
+				out_sleep(self, wait);
+				continue;
+			}
+			out_pop(self, &ev);
+			out_send(self, &ev);
+			continue;
+		}
+		if (!walking)
+			return NULL;
+		sem_wait(&self->out_sem);
+	}
+}
+
+static
+int out_thread_start(alsa_seqmidi_t *self)
+{
+	int prio = jack_server_priority(self->jack) - 1;
+
+	jack_ringbuffer_reset(self->out_ring);
+	__atomic_store_n(&self->out_walking, 1, __ATOMIC_RELEASE);
+	if (jack_is_realtime(self->jack) && prio > 0 &&
+	    !jack_client_create_thread(self->jack, &self->out_thread, prio, 1, out_thread, self))
+		return 0;
+	if (!jack_client_create_thread(self->jack, &self->out_thread, 0, 0, out_thread, self))
+		return 0;
+	__atomic_store_n(&self->out_walking, 0, __ATOMIC_RELEASE);
+	error_log("alsa_seqmidi: cannot create the output thread");
+	return -1;
+}
+
+static
+void out_thread_stop(alsa_seqmidi_t *self)
+{
+	if (!__atomic_exchange_n(&self->out_walking, 0, __ATOMIC_ACQ_REL))
+		return;
+	sem_post(&self->out_sem);
+	pthread_join(self->out_thread, NULL);
 }
 
 static
@@ -298,15 +605,7 @@ int alsa_seqmidi_attach(alsa_midi_t *m)
 
 	self->queue = snd_seq_alloc_queue(self->seq);
 
-	// set high resolution
-	if (snd_seq_get_queue_timer(self->seq, self->queue, self->timer) == 0) {
-		snd_seq_queue_timer_set_resolution(self->timer, UINT_MAX);
-		snd_seq_set_queue_timer(self->seq, self->queue, self->timer);
-	} else {
-		error_log("failed to set alsa timer in high resolution");
-    }
-
-	snd_seq_start_queue(self->seq, self->queue, 0);
+	queue_start(self);
 
 	stream_attach(self, PORT_INPUT);
 	stream_attach(self, PORT_OUTPUT);
@@ -370,10 +669,14 @@ int alsa_seqmidi_start(alsa_midi_t *m)
 	add_ports(&self->stream[PORT_INPUT]);
 	add_ports(&self->stream[PORT_OUTPUT]);
 
+	if (out_thread_start(self))
+		return -EAGAIN;
+
 	self->keep_walking = 1;
 
 	if ((err = pthread_create(&self->port_thread, NULL, port_thread, self))) {
 		self->keep_walking = 0;
+		out_thread_stop(self);
 		return -errno;
 	}
 
@@ -397,6 +700,7 @@ int alsa_seqmidi_stop(alsa_midi_t *m)
 	sem_post(&self->port_sem);
 	pthread_join(self->port_thread, NULL);
 	self->port_thread = 0;
+	out_thread_stop(self);
 
 	return 0;
 }
@@ -729,6 +1033,7 @@ void set_process_info(struct process_info *info, alsa_seqmidi_t *self, int dir, 
 
 	info->cur_frames = jack_frame_time(self->jack);
 	info->have_alsa_time = 0;
+	info->wrote = 0;
 
 	if (info->period_start + info->nframes < info->cur_frames) {
 		int periods_lost = (info->cur_frames - info->period_start) / info->nframes;
@@ -738,11 +1043,10 @@ void set_process_info(struct process_info *info, alsa_seqmidi_t *self, int dir, 
 }
 
 /*
- * ALSA's queue real time and JACK's frame time, sampled together; events are
- * placed by the difference of the two clocks. Only needed when there is an
- * event to place, so cycles without MIDI make no queue-status ioctl (it takes
- * the queue lock, an rt_mutex on PREEMPT_RT). Sampling the pair later in the
- * cycle moves both clocks alike, so event positions are unchanged.
+ * ALSA's queue real time and JACK's clock, sampled together; input events are
+ * placed by the difference of the two. Only needed when there is an event to
+ * place. The time of a tickless queue needs no ioctl (which takes the queue
+ * lock, an rt_mutex on PREEMPT_RT).
  */
 static
 void need_alsa_time(alsa_seqmidi_t *self, struct process_info *info)
@@ -752,14 +1056,17 @@ void need_alsa_time(alsa_seqmidi_t *self, struct process_info *info)
 
 	if (info->have_alsa_time)
 		return;
-	snd_seq_queue_status_alloca(&status);
-
-	info->cur_frames = jack_frame_time(self->jack);
+	info->have_alsa_time = 1;
+	info->jack_time = jack_get_time();
+	if (self->queue_tickless) {
+		info->alsa_time = monotonic_nsec() - self->queue_epoch;
+		return;
+	}
 	// immediately get alsa'a real time (uhh, why everybody has their own 'real' time)
+	snd_seq_queue_status_alloca(&status);
 	snd_seq_get_queue_status(self->seq, self->queue, status);
 	alsa_time = snd_seq_queue_status_get_real_time(status);
 	info->alsa_time = alsa_time->tv_sec * NSEC_PER_SEC + alsa_time->tv_nsec;
-	info->have_alsa_time = 1;
 }
 
 static
@@ -863,8 +1170,8 @@ void input_event(alsa_seqmidi_t *self, snd_seq_event_t *alsa_event, struct proce
 	jack_midi_data_t data[MAX_EVENT_SIZE];
 	stream_t *str = &self->stream[PORT_INPUT];
 	long size;
-	int64_t alsa_time, time_offset;
-	int64_t frame_offset, event_frame;
+	int64_t alsa_time;
+	int64_t event_frame;
 	port_t *port;
 
 	port = port_get(str->ports, alsa_event->source);
@@ -887,9 +1194,10 @@ void input_event(alsa_seqmidi_t *self, snd_seq_event_t *alsa_event, struct proce
 
 	need_alsa_time(self, info);
 	alsa_time = alsa_event->time.time.tv_sec * NSEC_PER_SEC + alsa_event->time.time.tv_nsec;
-	time_offset = info->alsa_time - alsa_time;
-	frame_offset = (info->sample_rate * time_offset) / NSEC_PER_SEC;
-	event_frame = (int64_t)info->cur_frames - info->period_start - frame_offset + info->nframes;
+	// the frame it was at JACK's clock when it arrived, one period later
+	event_frame = (int32_t)(jack_time_to_frames(self->jack,
+			info->jack_time - (info->alsa_time - alsa_time) / NSEC_PER_USEC) - info->period_start);
+	event_frame += info->nframes;
 
 	debug_log("input: %d bytes at event_frame = %d", (int)size, (int)event_frame);
 
@@ -941,63 +1249,40 @@ void alsa_seqmidi_read(alsa_midi_t *m, jack_nframes_t nframes)
 static
 void do_jack_output(alsa_seqmidi_t *self, port_t *port, struct process_info* info)
 {
-	stream_t *str = &self->stream[info->dir];
 	int nevents = jack_midi_get_event_count(port->jack_buf);
-	int i, err;
-	if (nevents > 0)
-		need_alsa_time(self, info);
+	int i;
+
 	for (i=0; i<nevents; ++i) {
 		jack_midi_event_t jack_event;
-		snd_seq_event_t alsa_event;
-		int64_t frame_offset;
-		int64_t out_time;
-		snd_seq_real_time_t out_rt;
+		out_head_t head;
+		int32_t frame_offset;
 
 		jack_midi_event_get(&jack_event, port->jack_buf, i);
 
-		snd_seq_ev_clear(&alsa_event);
-		snd_midi_event_reset_encode(str->codec);
-		if (!snd_midi_event_encode(str->codec, jack_event.buffer, jack_event.size, &alsa_event))
-			continue; // invalid event
-
-		snd_seq_ev_set_source(&alsa_event, self->port_id);
-		snd_seq_ev_set_dest(&alsa_event, port->remote.client, port->remote.port);
-
 		/* NOTE: in case of xrun it could become negative, so it is essential to use signed type! */
-		frame_offset = (int64_t)jack_event.time + info->period_start + info->nframes - info->cur_frames;
+		frame_offset = (int32_t)(jack_event.time + info->period_start + info->nframes - info->cur_frames);
 		if (frame_offset < 0) {
 			frame_offset = info->nframes + jack_event.time;
-			error_log("internal xrun detected: frame_offset = %"PRId64"\n", frame_offset);
+			error_log("internal xrun detected: frame_offset = %d\n", (int)frame_offset);
 		}
-		/* Ken Ellinwood reported problems with this assert.
-		 * Seems, magic 2 should be replaced with nperiods. */
-		//FIXME: assert (frame_offset < info->nframes*2);
-		//if (frame_offset < info->nframes * info->nperiods)
-		//        debug_log("alsa_out: BLAH-BLAH-BLAH");
 
-		out_time = info->alsa_time + (frame_offset * NSEC_PER_SEC) / info->sample_rate;
+		head.due = jack_frames_to_time(self->jack, info->cur_frames + frame_offset);
+		// keeps the order within the port
+		if (head.due < port->last_out_time)
+			head.due = port->last_out_time;
+		else
+			port->last_out_time = head.due;
+		head.dest = port->remote;
+		head.size = jack_event.size;
 
-		debug_log("alsa_out: frame_offset = %lld, info->alsa_time = %lld, out_time = %lld, port->last_out_time = %lld",
-			frame_offset, info->alsa_time, out_time, port->last_out_time);
-
-		// we should use absolute time to prevent reordering caused by rounding errors
-		if (out_time < port->last_out_time) {
-			debug_log("alsa_out: limiting out_time %lld at %lld", out_time, port->last_out_time);
-			out_time = port->last_out_time;
-		} else
-			port->last_out_time = out_time;
-
-		out_rt.tv_nsec = out_time % NSEC_PER_SEC;
-		out_rt.tv_sec = out_time / NSEC_PER_SEC;
-		snd_seq_ev_schedule_real(&alsa_event, self->queue, 0, &out_rt);
-
-		err = snd_seq_event_output(self->seq, &alsa_event);
-		debug_log("alsa_out: written %d bytes to %s at %+d (%lld): %d", (int)jack_event.size, port->name, (int)frame_offset, out_time, err);
+		if (jack_ringbuffer_write_space(self->out_ring) < sizeof(head) + head.size) {
+			__atomic_fetch_add(&self->out_dropped, 1, __ATOMIC_RELAXED);
+			continue;
+		}
+		jack_ringbuffer_write(self->out_ring, (char*)&head, sizeof(head));
+		jack_ringbuffer_write(self->out_ring, (char*)jack_event.buffer, head.size);
+		info->wrote = 1;
 	}
-	return;
-
-	// may be unused
-	(void)err;
 }
 
 static
@@ -1011,5 +1296,6 @@ void alsa_seqmidi_write(alsa_midi_t *m, jack_nframes_t nframes)
 
 	set_process_info(&info, self, PORT_OUTPUT, nframes);
 	jack_process(self, &info);
-	snd_seq_drain_output(self->seq);
+	if (info.wrote)
+		sem_post(&self->out_sem);
 }

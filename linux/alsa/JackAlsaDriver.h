@@ -158,6 +158,9 @@ class JackAlsaDriver : public JackAudioDriver
         jack_nframes_t get_sample_rate() const;
         jack_nframes_t frame_time() const;
         jack_nframes_t last_frame_time() const;
+        jack_nframes_t time_to_frames(jack_time_t time) const;
+        jack_time_t frames_to_time(jack_nframes_t frames) const;
+        int server_priority() const;
 };
 
 } // end of namespace

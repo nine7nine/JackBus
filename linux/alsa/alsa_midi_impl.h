@@ -42,6 +42,10 @@ extern "C"
     jack_nframes_t JACK_get_sample_rate(jack_client_t *);
     jack_nframes_t JACK_frame_time(jack_client_t *);
     jack_nframes_t JACK_last_frame_time(jack_client_t *);
+    jack_time_t JACK_get_time(void);
+    jack_nframes_t JACK_time_to_frames(jack_client_t *, jack_time_t);
+    jack_time_t JACK_frames_to_time(jack_client_t *, jack_nframes_t);
+    int JACK_server_priority(jack_client_t *);
 
 #define jack_is_realtime JACK_is_realtime
 #define jack_client_create_thread JACK_client_create_thread
@@ -55,6 +59,10 @@ extern "C"
 #define jack_get_sample_rate JACK_get_sample_rate
 #define jack_frame_time JACK_frame_time
 #define jack_last_frame_time JACK_last_frame_time
+#define jack_get_time JACK_get_time
+#define jack_time_to_frames JACK_time_to_frames
+#define jack_frames_to_time JACK_frames_to_time
+#define jack_server_priority JACK_server_priority
 
 #ifdef __cplusplus
 } // extern "C"
