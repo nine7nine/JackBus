@@ -397,12 +397,7 @@ static int register_port(struct pw_filter *f, struct filter_port *p)
 
 	unsigned long flags = out ? JackPortIsOutput : JackPortIsInput;
 	int kind = p->is_midi ? JACKBUS_MIDI : JACKBUS_AUDIO;
-	p->bport = jackbus_port_add(f->node, name, kind, flags);
-	for (int i = 2; p->bport == NULL && i < 100; i++) {
-		char unique[310];
-		snprintf(unique, sizeof(unique), "%s-%d", name, i);
-		p->bport = jackbus_port_add(f->node, unique, kind, flags);
-	}
+	p->bport = shim_port_add_unique(f->node, name, kind, flags);
 	if (p->bport == NULL)
 		return -EIO;
 	shim_own_port(jackbus_port_jack(p->bport), f->node_id);

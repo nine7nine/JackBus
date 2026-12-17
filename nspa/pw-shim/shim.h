@@ -95,6 +95,7 @@ void shim_fill_position(struct spa_io_position *pos, const jackbus_cycle_t *cycl
 /* the JACK port name for a port of node node_name: "<node>/<port>", or the
  * port alone when the node has the client's name */
 void shim_app_port_name(const char *node_name, const char *port, char *buf, size_t size);
+jackbus_port_t *shim_port_add_unique(jackbus_node_t *node, const char *name, int kind, unsigned long flags);
 
 /* the data loop (loop.c): pw_loop_invoke() on it runs the function in the
  * JACK realtime thread at the start of the next cycle (or at once, in the

@@ -1373,12 +1373,7 @@ SHIM_EXPORT int pw_stream_connect(struct pw_stream *s, enum pw_direction directi
 			spa_type_audio_channel_to_short_name(s->info.position[ch]);
 		shim_app_port_name(pw_properties_get(s->props, PW_KEY_NODE_NAME), base, name, sizeof(name));
 		int kind = s->midi ? JACKBUS_MIDI : JACKBUS_AUDIO;
-		s->ports[ch] = jackbus_port_add(s->node, name, kind, jflags);
-		for (int k = 2; s->ports[ch] == NULL && k < 100; k++) {
-			char unique[310];
-			snprintf(unique, sizeof(unique), "%s-%d", name, k);
-			s->ports[ch] = jackbus_port_add(s->node, unique, kind, jflags);
-		}
+		s->ports[ch] = shim_port_add_unique(s->node, name, kind, jflags);
 		if (s->ports[ch] == NULL) {
 			for (uint32_t i = 0; i < ch; i++) {
 				jackbus_port_remove(s->ports[i]);

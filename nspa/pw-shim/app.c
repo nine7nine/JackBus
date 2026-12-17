@@ -406,6 +406,33 @@ void shim_app_port_name(const char *node_name, const char *port, char *buf, size
 		snprintf(buf, size, "%s/%s", n, port);
 }
 
+/* A port added as name, else the first free of name-2 ... name-99. A name the node has
+ * already is never asked for: each refusal is an error in the server's log. */
+jackbus_port_t *shim_port_add_unique(jackbus_node_t *node, const char *name, int kind, unsigned long flags)
+{
+	jack_client_t *c = jackbus_node_client(node);
+	const char *client = c ? jack_get_client_name(c) : NULL;
+	for (int k = 1; k < 100; k++) {
+		char port[310], full[700];
+		if (k == 1)
+			snprintf(port, sizeof(port), "%s", name);
+		else
+			snprintf(port, sizeof(port), "%s-%d", name, k);
+		if (client) {
+			snprintf(full, sizeof(full), "%s:%s", client, port);
+			if (jack_port_by_name(c, full) != NULL)
+				continue;
+		}
+		jackbus_port_t *p = jackbus_port_add(node, port, kind, flags);
+		if (p != NULL)
+			return p;
+		/* taken meanwhile (another thread of the process): the next; else a real failure */
+		if (client == NULL || jack_port_by_name(c, full) == NULL)
+			return NULL;
+	}
+	return NULL;
+}
+
 /* spa_io_position from the node's cycle record (realtime thread) */
 void shim_fill_position(struct spa_io_position *pos, const jackbus_cycle_t *c, jack_client_t *client)
 {
