@@ -52,6 +52,7 @@ class SERVER_EXPORT JackLinuxFutex : public detail::JackSynchro
 
         int fSharedMem;
         FutexData* fFutex;
+        FutexData* fRetired;    // disconnected, still mapped (Disconnect)
         bool fPrivate;
         bool fPromiscuous;
         int fPromiscuousGid;
@@ -59,10 +60,12 @@ class SERVER_EXPORT JackLinuxFutex : public detail::JackSynchro
     protected:
 
         void BuildName(const char* name, const char* server_name, char* res, int size);
+        void UnmapRetired();
 
     public:
 
         JackLinuxFutex();
+        ~JackLinuxFutex();
 
         bool Signal();
         bool SignalAll();

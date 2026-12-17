@@ -61,6 +61,21 @@ namespace Jack
 {
 
 #if defined(__SANITIZE_THREAD__)
+/*
+ TSan builds only. GCC's instrumentation gives each function an exception cleanup (for
+ __tsan_func_exit), and glibc declares syscall() nothrow, so a futex wait's call has no
+ entry in that cleanup's table: a thread cancelled while it waits there (JackPosixThread
+ cancels asynchronously) cannot be unwound, and std::terminate ends the process. Called
+ through a pointer, the wait is a call that may throw: the unwinding goes on. Other builds
+ call syscall() directly (no cleanup table there).
+ */
+static long (* volatile sFutexWait)(long, ...) = ::syscall;
+#define JACK_FUTEX_WAIT sFutexWait
+#else
+#define JACK_FUTEX_WAIT ::syscall
+#endif
+
+#if defined(__SANITIZE_THREAD__)
 // JackActivationCount: a counter decremented without a Signal()
 void JackTsanCycleRelease()
 {
@@ -68,7 +83,7 @@ void JackTsanCycleRelease()
 }
 #endif
 
-JackLinuxFutex::JackLinuxFutex() : JackSynchro(), fSharedMem(-1), fFutex(NULL), fPrivate(false)
+JackLinuxFutex::JackLinuxFutex() : JackSynchro(), fSharedMem(-1), fFutex(NULL), fRetired(NULL), fPrivate(false)
 {
     const char* promiscuous = getenv("JACK_PROMISCUOUS_SERVER");
     fPromiscuous = (promiscuous != NULL);
@@ -88,26 +103,29 @@ void JackLinuxFutex::BuildName(const char* client_name, const char* server_name,
 
 bool JackLinuxFutex::Signal()
 {
-    if (!fFutex) {
+    // read once: another thread of the process may disconnect it meanwhile (Disconnect
+    // keeps the page mapped for that)
+    FutexData* futex = __atomic_load_n(&fFutex, __ATOMIC_ACQUIRE);
+    if (!futex) {
         jack_error("JackLinuxFutex::Signal name = %s already deallocated!!", fName);
         return false;
     }
 
     // before the flush check: a flushed signal (to the driver, end of graph)
     // still orders this client's buffer accesses before the next cycle
-    JACK_TSAN_RELEASE(fFutex);
+    JACK_TSAN_RELEASE(futex);
 
     if (__atomic_load_n(&fFlush, __ATOMIC_RELAXED)) {
         return true;
     }
 
-    if (! __sync_bool_compare_and_swap(&fFutex->futex, 0, 1))
+    if (! __sync_bool_compare_and_swap(&futex->futex, 0, 1))
     {
         // already unlocked, do not wake futex
-        if (! fFutex->internal) return true;
+        if (! futex->internal) return true;
     }
 
-    ::syscall(SYS_futex, fFutex, fFutex->internal ? FUTEX_WAKE_PRIVATE : FUTEX_WAKE, 1, NULL, NULL, 0);
+    ::syscall(SYS_futex, futex, futex->internal ? FUTEX_WAKE_PRIVATE : FUTEX_WAKE, 1, NULL, NULL, 0);
     return true;
 }
 
@@ -138,7 +156,7 @@ bool JackLinuxFutex::Wait()
             return true;
         }
 
-        if (::syscall(SYS_futex, fFutex, wait_mode, 0, NULL, NULL, 0) != 0)
+        if (JACK_FUTEX_WAIT(SYS_futex, fFutex, wait_mode, 0, NULL, NULL, 0) != 0)
             if (errno != EAGAIN && errno != EINTR)
                 return false;
     }
@@ -173,7 +191,7 @@ bool JackLinuxFutex::TimedWait(long usec)
             return true;
         }
 
-        if (::syscall(SYS_futex, fFutex, wait_mode, 0, &timeout, NULL, 0) != 0)
+        if (JACK_FUTEX_WAIT(SYS_futex, fFutex, wait_mode, 0, &timeout, NULL, 0) != 0)
             if (errno != EAGAIN && errno != EINTR)
                 return false;
     }
@@ -258,6 +276,7 @@ bool JackLinuxFutex::Connect(const char* name, const char* server_name)
         return true;
     }
 
+    UnmapRetired();
     if ((fSharedMem = shm_open(fName, O_RDWR, 0)) < 0) {
         jack_error("Connect: can't connect named futex name = %s err = %s", fName, strerror(errno));
         return false;
@@ -300,6 +319,7 @@ bool JackLinuxFutex::ConnectFd(int fd)
     if (fd < 0) {
         return false;
     }
+    UnmapRetired();
 
     struct stat st;
     if (fstat(fd, &st) < 0 || st.st_size < (off_t)sizeof(FutexData)) {
@@ -364,12 +384,34 @@ bool JackLinuxFutex::Disconnect()
         }
     }
 
-    munmap(fFutex, sizeof(FutexData));
-    fFutex = NULL;
+    /*
+     Another thread of this process may be signaling it right now: an in-process client's
+     realtime thread, still in a cycle of the graph from before this client was taken out
+     (late across a forced switch). The pointer goes (atomically: Signal reads it once) but
+     the page stays mapped until this slot is connected again or the table goes, so such a
+     signal lands on a futex nobody waits for, never on an unmapped page. One page a slot.
+     */
+    FutexData* futex = fFutex;
+    __atomic_store_n(&fFutex, (FutexData*)NULL, __ATOMIC_RELEASE);
+    UnmapRetired();
+    fRetired = futex;
 
     close(fSharedMem);
     fSharedMem = -1;
     return true;
+}
+
+void JackLinuxFutex::UnmapRetired()
+{
+    if (fRetired) {
+        munmap(fRetired, sizeof(FutexData));
+        fRetired = NULL;
+    }
+}
+
+JackLinuxFutex::~JackLinuxFutex()
+{
+    UnmapRetired();     // the table goes: no client of the process is left to signal it
 }
 
 // Server side: remove the futex name, but keep the mapping valid for a
