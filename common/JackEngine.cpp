@@ -704,7 +704,8 @@ void JackEngine::NotifyClients(int event, int sync, const char* message, int val
     }
 }
 
-int JackEngine::NotifyAddClient(JackClientInterface* new_client, const char* new_name, int refnum)
+// told: a bit per client that was told of the new one (UndoNotifyAddClient, if the open fails)
+int JackEngine::NotifyAddClient(JackClientInterface* new_client, const char* new_name, int refnum, uint64_t* told)
 {
     jack_log("JackEngine::NotifyAddClient: name = %s", new_name);
 
@@ -716,8 +717,31 @@ int JackEngine::NotifyAddClient(JackClientInterface* new_client, const char* new
             if (ClientNotify(old_client, refnum, new_name, kAddClient, false, "", 0, 0) < 0) {
                 jack_error("NotifyAddClient old_client fails name = %s", old_name);
                 // Not considered as a failure...
+            } else {
+                told[i >> 6] |= 1ULL << (i & 63);
             }
             if (ClientNotify(new_client, i, old_name, kAddClient, true, "", 0, 0) < 0) {
+#ifdef __linux__
+                /*
+                 A client whose futex file is gone (removed from outside, or replaced by
+                 another's of the same name) can be reached by no client that opens from
+                 now on: each would fail here, and so would every open after it (the
+                 desktop's applet, pavucontrol, jack_lsp: all refused until the process
+                 holding that client restarts). It is taken out, as one whose process died
+                 (the request channel removes it: its process sees the server close it and
+                 can open anew), and this open goes on. Only that certain case: a new
+                 client that fails for its own reasons still fails.
+                 */
+                JackExternalClient* broken = dynamic_cast<JackExternalClient*>(old_client);
+                if (broken && !fSynchroTable[i].IsPublished()) {
+                    if (!broken->IsDead()) {    // else already on its way out
+                        jack_error("Client %s can't be reached any more (its futex file is gone): removed", old_name);
+                        DetachDeadClient(i);
+                        fNotifier.RequestCheck();
+                    }
+                    continue;
+                }
+#endif
                 jack_error("NotifyAddClient new_client fails name = %s", new_name);
                 return -1;
             }
@@ -725,6 +749,18 @@ int JackEngine::NotifyAddClient(JackClientInterface* new_client, const char* new
     }
 
     return 0;
+}
+
+// An open that failed after NotifyAddClient began: the clients told of it hear it is gone
+// (a patchbay would otherwise keep a client that never was, and each libjack a futex mapping)
+void JackEngine::UndoNotifyAddClient(const char* name, int refnum, const uint64_t* told)
+{
+    for (int i = 0; i < CLIENT_NUM; i++) {
+        JackClientInterface* client = fClientTable[i];
+        if (client && i != refnum && (told[i >> 6] >> (i & 63)) & 1) {
+            ClientNotify(client, refnum, name, kRemoveClient, false, "", 0, 0);
+        }
+    }
 }
 
 void JackEngine::NotifyRemoveClient(const char* name, int refnum)
@@ -990,6 +1026,7 @@ int JackEngine::GetClientRefNum(const char* name)
 int JackEngine::ClientExternalOpen(const char* name, int pid, jack_uuid_t uuid, int* ref, int* shared_engine, int* shared_client, int* shared_graph_manager, int notify_fd)
 {
     char real_name[JACK_CLIENT_NAME_SIZE + 1];
+    uint64_t told[(CLIENT_NUM + 63) / 64] = { 0 };
 
     if (jack_uuid_empty(uuid)) {
         uuid = jack_client_uuid_generate();
@@ -1065,8 +1102,9 @@ int JackEngine::ClientExternalOpen(const char* name, int pid, jack_uuid_t uuid, 
     __atomic_store_n(&fClientTable[refnum], (JackClientInterface*)client, __ATOMIC_RELEASE);
     UpdateRefNumBound();
 
-    if (NotifyAddClient(client, real_name, refnum) < 0) {
+    if (NotifyAddClient(client, real_name, refnum, told) < 0) {
         jack_error("Cannot notify add client");
+        UndoNotifyAddClient(real_name, refnum, told);
         goto error;
     }
 
@@ -1180,6 +1218,7 @@ int JackEngine::ClientPriority(int refnum, bool on)
 int JackEngine::ClientInternalOpen(const char* name, int* ref, JackEngineControl** shared_engine, JackGraphManager** shared_manager, JackClientInterface* client, bool wait)
 {
     jack_log("JackEngine::ClientInternalOpen: name = %s", name);
+    uint64_t told[(CLIENT_NUM + 63) / 64] = { 0 };
 
     int refnum = AllocateRefnum();
     if (refnum < 0) {
@@ -1202,8 +1241,9 @@ int JackEngine::ClientInternalOpen(const char* name, int* ref, JackEngineControl
     __atomic_store_n(&fClientTable[refnum], (JackClientInterface*)client, __ATOMIC_RELEASE);
     UpdateRefNumBound();
 
-    if (NotifyAddClient(client, name, refnum) < 0) {
+    if (NotifyAddClient(client, name, refnum, told) < 0) {
         jack_error("Cannot notify add client");
+        UndoNotifyAddClient(name, refnum, told);
         goto error;
     }
 
@@ -1215,10 +1255,12 @@ int JackEngine::ClientInternalOpen(const char* name, int* ref, JackEngineControl
     return 0;
 
 error:
-    // Cleanup...
-    fSynchroTable[refnum].Destroy();
-    __atomic_store_n(&fClientTable[refnum], (JackClientInterface*)NULL, __ATOMIC_RELEASE);
-    UpdateRefNumBound();
+    // Cleanup... (no refnum: nothing to undo; fSynchroTable[-1] was written before)
+    if (refnum >= 0) {
+        fSynchroTable[refnum].Destroy();
+        __atomic_store_n(&fClientTable[refnum], (JackClientInterface*)NULL, __ATOMIC_RELEASE);
+        UpdateRefNumBound();
+    }
     return -1;
 }
 

@@ -84,6 +84,9 @@ class SERVER_EXPORT JackLinuxFutex : public detail::JackSynchro
         // server: open another client's futex file by name, as a libjack would
         // (O_RDWR, close-on-exec), -1 if it is gone
         int OpenNamedFd(const char* name, const char* server_name);
+        // server: the futex file's name still leads to this futex (nobody removed or
+        // replaced the file): a client that opens can connect it
+        bool IsPublished() const;
 
         void Destroy();
         void DestroyKeepMapped();  // unlink the name, leave the mapping (see JackEngine::ClientCloseAux)

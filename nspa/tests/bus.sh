@@ -140,6 +140,25 @@ else
     flunk "spoof" "$out/proto-spoof"
 fi
 kill $vp 2>/dev/null; wait $vp 2>/dev/null
+# a client whose futex file is gone (removed from outside) is reached by no client that
+# opens: it is taken out, and clients of both kinds go on opening (they were all refused,
+# until its process restarted)
+bc -s 8 src unreach >"$out/unreach" 2>&1 & up=$!
+i=0; while [ $i -lt 50 ] && ! jack_lsp 2>/dev/null | grep -q '^unreach:'; do sleep 0.1; i=$((i + 1)); done
+rm -f /dev/shm/jack_sem.*_jbbus_unreach
+if bc -b probe after-unreach-bus >"$out/after-unreach-bus" 2>&1 && bc probe after-unreach-p9 >"$out/after-unreach-p9" 2>&1; then
+    i=0; while [ $i -lt 20 ] && jack_lsp 2>/dev/null | grep -q '^unreach:'; do sleep 0.1; i=$((i + 1)); done
+    if jack_lsp 2>/dev/null | grep -q '^unreach:'; then
+        flunk "a client whose futex file is gone: the others open, but it is still there"
+    else
+        pass "a client whose futex file is gone is taken out; JackBus and protocol-9 clients still open"
+    fi
+else
+    flunk "a client whose futex file is gone blocks opens" "$out/after-unreach-bus" "$out/after-unreach-p9"
+fi
+# it leaves by itself once the server has closed it (a sanitizer's report is whole then)
+i=0; while [ $i -lt 50 ] && kill -0 $up 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+kill $up 2>/dev/null; wait $up 2>/dev/null
 # two clients told one name is free both open with it (two processes reconnecting at
 # once after a server restart): the second is refused, and the first stays reachable
 if timeout 20 "$out/bus_proto" jbbus samename >"$out/proto-samename" 2>&1; then

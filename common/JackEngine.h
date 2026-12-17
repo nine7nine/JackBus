@@ -240,7 +240,8 @@ class SERVER_EXPORT JackEngine : public JackLockAble
         void DisconnectAllDeferred(jack_port_id_t port, std::vector<std::pair<jack_port_id_t, jack_port_id_t> >& removed);
         void CheckXRun(jack_time_t callback_usecs);
 
-        int NotifyAddClient(JackClientInterface* new_client, const char* new_name, int refnum);
+        int NotifyAddClient(JackClientInterface* new_client, const char* new_name, int refnum, uint64_t* told);
+        void UndoNotifyAddClient(const char* name, int refnum, const uint64_t* told);
         void NotifyRemoveClient(const char* name, int refnum);
 
         void ProcessNext(jack_time_t callback_usecs);

@@ -233,6 +233,19 @@ bool JackLinuxFutex::Allocate(const char* name, const char* server_name, int val
     return true;
 }
 
+// Server side: the name still leads to this allocated futex
+bool JackLinuxFutex::IsPublished() const
+{
+    if (!fFutex || fSharedMem < 0) {
+        return false;
+    }
+    char path[sizeof(fName) + 16];
+    snprintf(path, sizeof(path), "/dev/shm/%s", fName);
+    struct stat named, mine;
+    return stat(path, &named) == 0 && fstat(fSharedMem, &mine) == 0
+           && named.st_dev == mine.st_dev && named.st_ino == mine.st_ino;
+}
+
 // Client side : get the published futex from server
 bool JackLinuxFutex::Connect(const char* name, const char* server_name)
 {

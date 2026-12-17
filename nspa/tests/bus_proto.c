@@ -300,9 +300,8 @@ static int open_as(int fd, const char* name, int* notify, pthread_t* t)
 {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) return -1;
-    int* mine = malloc(sizeof(int));
-    *mine = sv[0];
-    pthread_create(t, NULL, notify_thread, mine);
+    *notify = sv[0];        /* the thread reads it from here: it lives as long as the caller's */
+    pthread_create(t, NULL, notify_thread, notify);
     unsigned char op[8 + 4 + 8 + NAME1];
     int type = kBusClientOpen, size = sizeof(op) - 8, pid = getpid();
     uint64_t uuid = 0;
@@ -317,7 +316,6 @@ static int open_as(int fd, const char* name, int* notify, pthread_t* t)
     close(sv[1]);
     if (read_all(fd, opres, sizeof(opres)) < 0) return -1;
     if (opres[0] == 0 && recv_trailer(fd) != 5) return -1;
-    *notify = sv[0];
     return opres[0];
 }
 
