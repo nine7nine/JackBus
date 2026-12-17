@@ -40,3 +40,10 @@ race:Jack::JackClient::ReleaseTimebase
 # Port fields in shared memory: a latency callback can write the latency of
 # a port that is being released; the slot is reinitialized when reused.
 race:Jack::JackPort::Release
+
+# Not a race: a model gap. Each client's realtime thread holds its robust slot in the
+# JackAliveTable (linux/JackAliveTable.cpp) for as long as it lives, and is cancelled holding
+# it (the kernel marks the slot FUTEX_OWNER_DIED: the server's death signal). A later client
+# of the same process on the same refnum initializes the slot again and locks it; TSan still
+# sees the cancelled thread's lock and reports a double lock (refnum_bound, reactivations).
+mutex:Jack::JackAliveTable::LockSlot

@@ -166,6 +166,8 @@ two_servers() {
 xrun_timer_case() {
     name=$1; server=$2; lib=$3; gating=$4
     skip_system "$name" "$server" "$lib" && return
+    # counts cycles in a fixed time: TSan's slowdown leaves too few to judge
+    [ "$san" = tsan ] && { echo "SKIP $name (tsan: timing)"; return; }
     SERVER_EXTRA=-S
     start_server "$server" "$out/$name.server.log" || { echo "FAIL $name: server"; SERVER_EXTRA=; fail=1; return; }
     SERVER_EXTRA=

@@ -67,6 +67,9 @@ wait_exit() {  # wait_exit <pid> <tenths>; sets st to the exit status, or "alive
     if kill -0 "$1" 2>/dev/null; then st=alive; else wait "$1" 2>/dev/null; st=$?; fi
 }
 
+timing_result() {  # as result, for a check of cycle timing: TSan's slowdown makes clients late
+    if [ "$2" != 0 ] && [ "${NSPA_SANITIZER:-}" = tsan ]; then echo "SKIP $1 (tsan: timing): $3"; else result "$@"; fi
+}
 result() {  # result <name> <ok:0|1> <message>
     if [ "$2" = 0 ]; then echo "PASS $1: $3"
     elif [ "$gating" = gating ]; then echo "FAIL $1: $3"; fail=1
@@ -315,7 +318,7 @@ elif start_jackdbus; then
             t=$(timings)
             l=$(field "$t" nspa_late 2); m=$(field "$t" nspa_late 3)
             [ -n "$l" ] && [ "$l" -ge 2 ] && [ "$l" -le 4 ] && [ "$m" = 0 ] && rc=0 || rc=1
-            result jackdbus-timings-unasked $rc "2 callbacks of 1.5 periods, before any request: nspa_late late $l, longest $m us"
+            timing_result jackdbus-timings-unasked $rc "2 callbacks of 1.5 periods, before any request: nspa_late late $l, longest $m us"
         else
             result jackdbus-timings-unasked 1 "client_timings: $(cat "$work/timings.out")"
         fi
@@ -332,7 +335,7 @@ elif start_jackdbus; then
             [ -n "$l" ] && [ "$l" -ge 3 ] && [ "$l" -le 6 ] || rc=1
             [ -n "$m" ] && [ "$m" -ge $((p_us * 135 / 100)) ] && [ "$m" -le $((p_us * 3)) ] || rc=1
             [ "$a" = 0 ] && [ "$s" = 0 ] || rc=1
-            result jackdbus-timings $rc "3 callbacks of 1.5 periods: nspa_late late $l, longest $m us; nspa_after late $a, nspa_steady late $s; listed: $names"
+            timing_result jackdbus-timings $rc "3 callbacks of 1.5 periods: nspa_late late $l, longest $m us; nspa_after late $a, nspa_steady late $s; listed: $names"
 
             call org.jackaudio.JackControl.ResetClientTimings
             sleep 0.3

@@ -44,6 +44,16 @@ struct node {
 static volatile sig_atomic_t stop;
 static void on_signal(int s) { (void)s; stop = 1; }
 
+static int count_threads(void)
+{
+    int n = 0;
+    DIR* d = opendir("/proc/self/task");
+    for (struct dirent* e; d && (e = readdir(d)) != NULL;)
+        n += e->d_name[0] != '.';
+    if (d) closedir(d);
+    return n;
+}
+
 static int process(jack_nframes_t n, void* arg)
 {
     struct node* nd = arg;
@@ -187,6 +197,7 @@ int main(int argc, char* argv[])
         fprintf(stderr, "bad role or missing source port\n");
         return 2;
     }
+    int threads_before = count_threads();     /* a sanitizer's own thread included */
     if (setup(&nd, name, bus, r, src) < 0) return 1;
     for (int i = 0; i < seconds * 10 && !stop; i++) usleep(100000);
     jack_deactivate(nd.client);
@@ -201,11 +212,6 @@ int main(int argc, char* argv[])
     jack_client_close(nd.client);
     /* every thread of the library ends with the client (one the server had taken out of
        the graph too): a thread left behind runs on a freed client */
-    int threads = 0;
-    DIR* d = opendir("/proc/self/task");
-    for (struct dirent* e; d && (e = readdir(d)) != NULL;)
-        threads += e->d_name[0] != '.';
-    if (d) closedir(d);
-    printf("%s: threads after close: %d\n", name, threads);
+    printf("%s: threads after close: %d, before the open: %d\n", name, count_threads(), threads_before);
     return ok ? 0 : 1;
 }

@@ -160,7 +160,9 @@ fi
 # libjack skipped the thread, then freed the client under it)
 i=0; while [ $i -lt 120 ] && ! grep -q 'threads after close' "$out/unreach"; do sleep 0.1; i=$((i + 1)); done
 wait $up 2>/dev/null
-if grep -q '^unreach: threads after close: 1$' "$out/unreach"; then
+if [ "$san" = tsan ]; then
+    echo "SKIP thread count after close (tsan: its own thread starts with the first one)"
+elif grep -qE '^unreach: threads after close: ([0-9]+), before the open: \1$' "$out/unreach"; then
     pass "a client taken out by the server closes cleanly: no thread left behind"
 else
     flunk "a client taken out by the server: $(grep 'threads after close' "$out/unreach")" "$out/unreach"
