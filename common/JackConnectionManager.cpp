@@ -54,20 +54,44 @@ JackConnectionManager::JackConnectionManager()
 JackConnectionManager::~JackConnectionManager()
 {}
 
+/*
+ JackBus: the highest port index and refnum any state of this graph has used, plus one. Raised
+ (never lowered) wherever a row is written: a port's connections, a refnum's ports, client
+ connections and activation counts. Every row above them is still as the constructor left it,
+ in both states, so CopyFrom stops there: an edit no longer reads the first line of all 4096
+ port rows (8 KB apart: a page each) of both states, nor the whole 256 KB client matrix, which
+ evicted the realtime threads' data from the shared caches and TLBs. Process-local: only the
+ server writes graph states (one server per process). A port or client that goes away leaves
+ the mark where it is, so a row it used stays covered.
+*/
+static int gPortHighWater = 0;
+static int gRefHighWater = 0;
+
+static inline void RaiseHighWater(int* mark, int index)
+{
+    if (index >= __atomic_load_n(mark, __ATOMIC_RELAXED)) {
+        __atomic_store_n(mark, index + 1, __ATOMIC_RELAXED);
+    }
+}
+
 void JackConnectionManager::CopyFrom(const JackConnectionManager& src)
 {
-    for (int i = 0; i < PORT_NUM_MAX; i++) {
+    const int ports = __atomic_load_n(&gPortHighWater, __ATOMIC_RELAXED);
+    const int refs = __atomic_load_n(&gRefHighWater, __ATOMIC_RELAXED);
+    const int port_bound = (ports < PORT_NUM_MAX) ? ports : PORT_NUM_MAX;
+    const int ref_bound = (refs < CLIENT_NUM) ? refs : CLIENT_NUM;
+    for (int i = 0; i < port_bound; i++) {
         fConnection[i].CopyFrom(src.fConnection[i]);
     }
-    for (int i = 0; i < CLIENT_NUM; i++) {
+    for (int i = 0; i < ref_bound; i++) {
         fInputPort[i].CopyFrom(src.fInputPort[i]);
         fOutputPort[i].CopyFrom(src.fOutputPort[i]);
     }
-    // small or dense: copy whole
-    memcpy((void*)&fConnectionRef, (const void*)&src.fConnectionRef, sizeof(fConnectionRef));
+    // the client matrix: rows of refnums in use, whole (a column above them is 0 in both)
+    fConnectionRef.CopyRows(src.fConnectionRef, ref_bound);
     // activation counts only: the per-cycle values are updated by RT threads
     // and reset from the counts when this state becomes current
-    for (int i = 0; i < CLIENT_NUM; i++) {
+    for (int i = 0; i < ref_bound; i++) {
         fInputCounter[i].CopyCount(src.fInputCounter[i]);
     }
     memcpy((void*)&fLoopFeedback, (const void*)&src.fLoopFeedback, sizeof(fLoopFeedback));
@@ -112,6 +136,8 @@ bool JackConnectionManager::IsLoopPathAux(int ref1, int ref2) const
 int JackConnectionManager::Connect(jack_port_id_t port_src, jack_port_id_t port_dst)
 {
     jack_log("JackConnectionManager::Connect port_src = %ld port_dst = %ld", port_src, port_dst);
+    RaiseHighWater(&gPortHighWater, int(port_src));
+    RaiseHighWater(&gPortHighWater, int(port_dst));
 
     if (fConnection[port_src].AddItem(port_dst)) {
         return 0;
@@ -161,6 +187,8 @@ const jack_int_t* JackConnectionManager::GetConnections(jack_port_id_t port_inde
 */
 int JackConnectionManager::AddInputPort(int refnum, jack_port_id_t port_index)
 {
+    RaiseHighWater(&gPortHighWater, int(port_index));
+    RaiseHighWater(&gRefHighWater, refnum);
     if (fInputPort[refnum].AddItem(port_index)) {
         jack_log("JackConnectionManager::AddInputPort ref = %ld port = %ld", refnum, port_index);
         return 0;
@@ -175,6 +203,8 @@ int JackConnectionManager::AddInputPort(int refnum, jack_port_id_t port_index)
 */
 int JackConnectionManager::AddOutputPort(int refnum, jack_port_id_t port_index)
 {
+    RaiseHighWater(&gPortHighWater, int(port_index));
+    RaiseHighWater(&gRefHighWater, refnum);
     if (fOutputPort[refnum].AddItem(port_index)) {
         jack_log("JackConnectionManager::AddOutputPort ref = %ld port = %ld", refnum, port_index);
         return 0;
@@ -235,6 +265,7 @@ const jack_int_t* JackConnectionManager::GetOutputPorts(int refnum)
 */
 void JackConnectionManager::InitRefNum(int refnum)
 {
+    RaiseHighWater(&gRefHighWater, refnum);
     fInputPort[refnum].Init();
     fOutputPort[refnum].Init();
     fConnectionRef.Init(refnum);
@@ -336,10 +367,33 @@ int JackConnectionManager::ResumeRefNumFirst(JackClientControl* control, JackSyn
     for (int w = 0; w < (CLIENT_NUM + 63) / 64; w++) {
         mask[w] = (w < words) ? __atomic_load_n(&first[w], __ATOMIC_RELAXED) : 0;
     }
+
+    // The connected successors, found as ResumeRefNum does (all-zero chunks skipped), in order
+    int next[CLIENT_NUM];
+    int n = 0;
+    const int chunk = 32 / sizeof(jack_int_t);
+    for (int base = 0; base < CLIENT_NUM; base += chunk) {
+        const int end = (base + chunk <= CLIENT_NUM) ? base + chunk : CLIENT_NUM;
+        if (end - base == chunk) {
+            uint64_t words4[4];
+            memcpy(words4, output_ref + base, sizeof(words4));
+            if ((words4[0] | words4[1] | words4[2] | words4[3]) == 0) {
+                continue;
+            }
+        }
+        for (int i = base; i < end; i++) {
+            if (output_ref[i] > 0) {
+                next[n++] = i;
+            }
+        }
+    }
+
+    // Flagged ones first, then the others, each in refnum order as before
     for (int pass = 0; pass < 2; pass++) {
-        for (int i = 0; i < CLIENT_NUM; i++) {
+        for (int k = 0; k < n; k++) {
+            const int i = next[k];
             const bool flagged = (mask[i >> 6] >> (i & 63)) & 1;
-            if (output_ref[i] <= 0 || flagged != (pass == 0)) {
+            if (flagged != (pass == 0)) {
                 continue;
             }
             timing[i].SetStatus(Triggered);
@@ -427,6 +481,8 @@ void JackConnectionManager::DecDirectConnection(jack_port_id_t port_src, jack_po
 */
 void JackConnectionManager::DirectConnect(int ref1, int ref2)
 {
+    RaiseHighWater(&gRefHighWater, ref1);
+    RaiseHighWater(&gRefHighWater, ref2);
     assert(ref1 >= 0 && ref2 >= 0);
 
     if (fConnectionRef.IncItem(ref1, ref2) == 1) { // First connection between client ref1 and client ref2

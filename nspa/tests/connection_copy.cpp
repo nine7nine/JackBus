@@ -41,6 +41,36 @@ int main()
                 printf("FAIL: round %d: destination differs after CopyFrom\n", round);
         }
     }
+    // The copy stops at the highest port and refnum used (JackBus): each way a row can be
+    // written must raise those marks. Each on rows no earlier operation used, so a way that
+    // does not would leave that row out of the copy.
+    {
+        jack_port_id_t port = 400;
+        int ref = 40;
+        const char* what[] = { "Connect", "AddInputPort", "AddOutputPort", "DirectConnect", "InitRefNum", "IncFeedbackConnection" };
+        for (int phase = 0; phase < 6; phase++) {
+            dst->CopyFrom(*src);
+            switch (phase) {
+                case 0: src->Connect(port, port + 1); break;
+                case 1: src->AddInputPort(ref, port); break;
+                case 2: src->AddOutputPort(ref, port); break;
+                case 3: src->DirectConnect(ref, ref + 1); break;
+                case 4: src->InitRefNum(ref); src->DirectConnect(ref + 1, ref); break;
+                case 5:     // between ports clients own (it asserts that)
+                    src->AddOutputPort(ref, port);
+                    src->AddInputPort(ref + 1, port + 1);
+                    src->IncFeedbackConnection(port, port + 1);
+                    break;
+            }
+            dst->CopyFrom(*src);
+            if (memcmp(src, dst, sizeof(JackConnectionManager)) != 0) {
+                printf("FAIL: after %s on fresh rows, CopyFrom left a difference\n", what[phase]);
+                failures++;
+            }
+            port += 4;
+            ref += 4;
+        }
+    }
     printf("%s: 300 rounds, CopyFrom result %s (%zu-byte state)\n", failures ? "FAIL" : "PASS",
            failures ? "differs" : "byte-identical", sizeof(JackConnectionManager));
     delete src;

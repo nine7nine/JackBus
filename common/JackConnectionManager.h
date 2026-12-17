@@ -210,6 +210,12 @@ class JackFixedMatrix
             return fTable[index];
         }
 
+        // JackBus: rows [0, rows) of src, whole (CopyFrom: the rows of refnums in use)
+        void CopyRows(const JackFixedMatrix& src, int rows)
+        {
+            memcpy((void*)fTable, (const void*)src.fTable, size_t(rows) * SIZE * sizeof(jack_int_t));
+        }
+
         jack_int_t IncItem(jack_int_t index1, jack_int_t index2)
         {
             fTable[index1][index2]++;
