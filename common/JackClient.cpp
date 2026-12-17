@@ -492,6 +492,17 @@ int JackClient::Deactivate()
 {
     jack_log("JackClient::Deactivate");
     if (!IsActive()) {
+        /*
+         The server may have taken this client out of the graph itself (its process
+         seemed to be dying, its futex could no longer be reached, a session manager
+         asked) and cleared the flag in the shared control: the realtime thread is
+         still there, waiting for a cycle that never comes. Stopped all the same, or
+         jack_client_close would free the client under it (heap-use-after-free when its
+         wait ends). Nothing if it was never started or is stopped already.
+         */
+        if (IsRealTime()) {
+            fThread.Kill();
+        }
         return 0;
     }
 

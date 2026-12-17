@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <dirent.h>
 
 #include <jack/jack.h>
 #include <jack/jackbus.h>
@@ -198,5 +199,13 @@ int main(int argc, char* argv[])
         printf("%s: %lu cycles\n", name, atomic_load(&nd.cycles));
     }
     jack_client_close(nd.client);
+    /* every thread of the library ends with the client (one the server had taken out of
+       the graph too): a thread left behind runs on a freed client */
+    int threads = 0;
+    DIR* d = opendir("/proc/self/task");
+    for (struct dirent* e; d && (e = readdir(d)) != NULL;)
+        threads += e->d_name[0] != '.';
+    if (d) closedir(d);
+    printf("%s: threads after close: %d\n", name, threads);
     return ok ? 0 : 1;
 }

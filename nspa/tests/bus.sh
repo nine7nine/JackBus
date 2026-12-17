@@ -156,9 +156,15 @@ if bc -b probe after-unreach-bus >"$out/after-unreach-bus" 2>&1 && bc probe afte
 else
     flunk "a client whose futex file is gone blocks opens" "$out/after-unreach-bus" "$out/after-unreach-p9"
 fi
-# it leaves by itself once the server has closed it (a sanitizer's report is whole then)
-i=0; while [ $i -lt 50 ] && kill -0 $up 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
-kill $up 2>/dev/null; wait $up 2>/dev/null
+# when it closes, its realtime thread ends with it (the server had cleared its active flag:
+# libjack skipped the thread, then freed the client under it)
+i=0; while [ $i -lt 120 ] && ! grep -q 'threads after close' "$out/unreach"; do sleep 0.1; i=$((i + 1)); done
+wait $up 2>/dev/null
+if grep -q '^unreach: threads after close: 1$' "$out/unreach"; then
+    pass "a client taken out by the server closes cleanly: no thread left behind"
+else
+    flunk "a client taken out by the server: $(grep 'threads after close' "$out/unreach")" "$out/unreach"
+fi
 # two clients told one name is free both open with it (two processes reconnecting at
 # once after a server restart): the second is refused, and the first stays reachable
 if timeout 20 "$out/bus_proto" jbbus samename >"$out/proto-samename" 2>&1; then
