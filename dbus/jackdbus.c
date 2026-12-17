@@ -636,6 +636,93 @@ static bool jack_dbus_log_open(void)
     return false;
 }
 
+/* Repeated errors: one already written in the last minute is not written again, only counted;
+   once a minute (with the next line logged) the count is written. A client retrying an
+   open that fails ~50 times a second wrote 4 lines each time (~4 MB a minute), and the
+   log's rotation then lost everything before it. The last 16 distinct lines are
+   remembered, so a cycle of several lines is caught too. Under g_log_lock. */
+#define ANSI_BOLD_ON    "\033[1m"
+#define ANSI_BOLD_OFF   "\033[22m"
+#define ANSI_COLOR_RED  "\033[31m"
+#define ANSI_RESET      "\033[0m"
+
+#define LOG_REPEAT_LINES 16
+#define LOG_REPEAT_SECS 60
+
+struct log_line
+{
+    char text[256];
+    bool error;
+    time_t written;
+    unsigned int repeats;
+};
+
+static struct log_line g_log_lines[LOG_REPEAT_LINES];
+static unsigned int g_log_lines_next;
+
+static void jack_dbus_log_write(const char *timestamp_str, bool error, const char *msg)
+{
+    if (!jack_dbus_log_open())
+    {
+        return;
+    }
+    if (error)
+    {
+        fprintf(g_logfile, "%s: " ANSI_BOLD_ON ANSI_COLOR_RED "ERROR: %s" ANSI_RESET "\n", timestamp_str, msg);
+    }
+    else
+    {
+        fprintf(g_logfile, "%s: %s\n", timestamp_str, msg);
+    }
+    fflush(g_logfile);
+}
+
+/* true: write msg; false: a repeat, counted */
+static bool jack_dbus_log_repeats(const char *timestamp_str, time_t now, bool error, const char *msg)
+{
+    struct log_line *same = NULL;
+    for (unsigned int i = 0; i < LOG_REPEAT_LINES; i++)
+    {
+        struct log_line *l = &g_log_lines[i];
+        if (l->repeats > 0 && now - l->written >= LOG_REPEAT_SECS)
+        {
+            char note[400];
+            snprintf(note, sizeof(note), "the line \"%.200s\" came %u more time%s in the last %ld s",
+                     l->text, l->repeats, (l->repeats == 1) ? "" : "s", (long)(now - l->written));
+            jack_dbus_log_write(timestamp_str, l->error, note);
+            l->repeats = 0;
+            l->written = now;
+        }
+        if (same == NULL && l->text[0] != 0 && l->error == error && strncmp(l->text, msg, sizeof(l->text) - 1) == 0)
+        {
+            same = l;
+        }
+    }
+    if (same != NULL)
+    {
+        if (now - same->written < LOG_REPEAT_SECS)
+        {
+            same->repeats++;
+            return false;
+        }
+        same->written = now;
+        return true;
+    }
+    struct log_line *l = &g_log_lines[g_log_lines_next++ % LOG_REPEAT_LINES];
+    if (l->repeats > 0)
+    {
+        char note[400];
+        snprintf(note, sizeof(note), "the line \"%.200s\" came %u more time%s in the last %ld s",
+                 l->text, l->repeats, (l->repeats == 1) ? "" : "s", (long)(now - l->written));
+        jack_dbus_log_write(timestamp_str, l->error, note);
+    }
+    snprintf(l->text, sizeof(l->text), "%s", msg);
+    l->error = error;
+    l->written = now;
+    l->repeats = 0;
+    return true;
+}
+
 void 
 jack_dbus_info_callback(const char *msg)
 {
@@ -652,18 +739,9 @@ jack_dbus_info_callback(const char *msg)
     }
 
     pthread_mutex_lock(&g_log_lock);
-    if (jack_dbus_log_open())
-    {
-        fprintf(g_logfile, "%s: %s\n", timestamp_str, msg);
-        fflush(g_logfile);
-    }
+    jack_dbus_log_write(timestamp_str, false, msg);     /* (repeats: errors only) */
     pthread_mutex_unlock(&g_log_lock);
 }
-
-#define ANSI_BOLD_ON    "\033[1m"
-#define ANSI_BOLD_OFF   "\033[22m"
-#define ANSI_COLOR_RED  "\033[31m"
-#define ANSI_RESET      "\033[0m"
 
 void 
 jack_dbus_error_callback(const char *msg)
@@ -683,10 +761,9 @@ jack_dbus_error_callback(const char *msg)
     }
 
     pthread_mutex_lock(&g_log_lock);
-    if (jack_dbus_log_open())
+    if (jack_dbus_log_repeats(timestamp_str, timestamp, true, msg))
     {
-        fprintf(g_logfile, "%s: " ANSI_BOLD_ON ANSI_COLOR_RED "ERROR: %s" ANSI_RESET "\n", timestamp_str, msg);
-        fflush(g_logfile);
+        jack_dbus_log_write(timestamp_str, true, msg);
     }
     pthread_mutex_unlock(&g_log_lock);
 }

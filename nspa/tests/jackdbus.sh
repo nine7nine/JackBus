@@ -463,6 +463,20 @@ fi
 rm -f /dev/shm/jack-* /dev/shm/jack_* 2>/dev/null
 rm -rf "$HOME/.config/jack"
 
+# 1h. one error again and again (a client retrying an open that fails, ~50 a second) is
+# written once, then counted, not written each time: such a flood wrote ~4 MB a minute and
+# the log's rotation lost everything before it
+if start_jackdbus; then
+    log0=$(wc -l < "$log" 2>/dev/null || echo 0)
+    for i in $(seq 1 30); do call org.jackaudio.JackPatchbay.DetachClient string:nspa_repeated; done
+    n=$(tail -n +"$((log0 + 1))" "$log" 2>/dev/null | grep -c "Can't execute this method with stopped JACK server")
+    rc=1; [ "$n" = 1 ] && rc=0
+    result jackdbus-log-repeats $rc "30 identical errors: $n line(s) in the log"
+    kill -TERM $JD_PID; wait_exit $JD_PID 50; [ "$st" = alive ] && kill -KILL $JD_PID
+else
+    echo "FAIL jackdbus-log-repeats: jackdbus did not come up"; fail=1
+fi
+
 # 2. crash handler
 if start_jackdbus; then
     kill -SEGV $JD_PID
